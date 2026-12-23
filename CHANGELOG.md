@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1 (fork)
+
+- The built `lib` is committed and the archive leaves out the example, so an app can install a pinned commit: `https://github.com/mahdi-awadi/face-liveness-react-native/archive/<commit>.tar.gz`.
+- Android: model assets are added with `srcDir`, which Android Gradle Plugin 9 supports.
+
 ## 1.2.0 (fork)
 
 Based on upstream 1.1.0 (https://github.com/vishalsgithub/face-liveness-react-native, Apache-2.0).

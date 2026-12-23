@@ -1,3 +1,11 @@
 *.pbxproj -text
 # specific for windows script files
 *.bat text eol=crlf
+
+# Not needed by apps that install the archive.
+/example export-ignore
+/.yarn export-ignore
+/.github export-ignore
+/yarn.lock export-ignore
+/cpp/tests export-ignore
+/src/__tests__ export-ignore

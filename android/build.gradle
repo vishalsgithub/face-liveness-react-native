@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.1).
 buildscript {
   ext.FaceLiveness = [
     kotlinVersion: "2.0.21",
@@ -60,7 +61,7 @@ android {
   // Models are shared with iOS: models/face_liveness/** -> assets/face_liveness/**.
   sourceSets {
     main {
-      assets.srcDirs += "${projectDir}/../models"
+      assets.srcDir "${projectDir}/../models"
     }
   }
 

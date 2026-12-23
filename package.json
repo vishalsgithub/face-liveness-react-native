@@ -1,6 +1,6 @@
 {
   "name": "@solankivishal/react-native-face-liveness",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "On-device face liveness (anti-spoofing) detection for React Native. Drop-in camera component that tells real faces from photos, screens and masks, powered by ncnn. New Architecture.",
   "main": "./lib/module/index.js",
   "types": "./lib/typescript/src/index.d.ts",
