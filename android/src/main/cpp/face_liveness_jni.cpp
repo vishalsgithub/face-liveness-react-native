@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 // JNI bridge from com.faceliveness.NativeEngine to the C API in cpp/face_liveness.h.
 
 #include <jni.h>
@@ -73,6 +74,40 @@ JNIEXPORT jfloatArray JNICALL Java_com_faceliveness_NativeEngine_nativeDetectRgb
     const int32_t count = fl_detect(Handle(handle), data, width, height, bytes_per_row, FL_FORMAT_RGBA,
                                     orientation, all_faces ? 1 : 0, faces, kMaxFaces);
     return ToResult(env, count, faces);
+}
+
+JNIEXPORT jlong JNICALL Java_com_faceliveness_NativeEngine_nativeTrackerCreate(JNIEnv*, jclass) {
+    return static_cast<jlong>(reinterpret_cast<intptr_t>(fl_tracker_create()));
+}
+
+JNIEXPORT void JNICALL Java_com_faceliveness_NativeEngine_nativeTrackerDestroy(JNIEnv*, jclass, jlong tracker) {
+    fl_tracker_destroy(Handle(tracker));
+}
+
+JNIEXPORT void JNICALL Java_com_faceliveness_NativeEngine_nativeTrackerReset(JNIEnv*, jclass, jlong tracker) {
+    fl_tracker_reset(Handle(tracker));
+}
+
+// Layout: [status, has face, x1, y1, x2, y2, detection confidence, liveness,
+//          guidance, live, consecutive, verified, newly verified].
+JNIEXPORT jfloatArray JNICALL Java_com_faceliveness_NativeEngine_nativeAnalyzeYuv420(
+    JNIEnv* env, jclass, jlong handle, jlong tracker, jobject y, jobject u, jobject v, jint width,
+    jint height, jint y_row_stride, jint uv_row_stride, jint uv_pixel_stride, jint orientation,
+    jfloat threshold, jint required_frames, jlong now_ms) {
+    FlFrame f = {};
+    const int32_t status = fl_analyze_yuv420(
+        Handle(handle), Handle(tracker), static_cast<const uint8_t*>(env->GetDirectBufferAddress(y)),
+        static_cast<const uint8_t*>(env->GetDirectBufferAddress(u)),
+        static_cast<const uint8_t*>(env->GetDirectBufferAddress(v)), width, height, y_row_stride,
+        uv_row_stride, uv_pixel_stride, orientation, threshold, required_frames, now_ms, &f);
+    const jfloat values[13] = {
+        static_cast<jfloat>(status), static_cast<jfloat>(f.has_face),
+        f.face.x1, f.face.y1, f.face.x2, f.face.y2, f.face.detection_confidence, f.face.liveness,
+        static_cast<jfloat>(f.guidance), static_cast<jfloat>(f.live), static_cast<jfloat>(f.consecutive),
+        static_cast<jfloat>(f.verified), static_cast<jfloat>(f.newly_verified)};
+    jfloatArray array = env->NewFloatArray(13);
+    if (array) env->SetFloatArrayRegion(array, 0, 13, values);
+    return array;
 }
 
 }  // extern "C"

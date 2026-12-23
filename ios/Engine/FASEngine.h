@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 //  FASEngine.h
 //  FaceAntiSpoofing
@@ -20,10 +21,12 @@ typedef NS_ERROR_ENUM(FASErrorDomain, FASErrorCode) {
     FASErrorInvalidConfig = -102,
     FASErrorLoadDetector = -103,
     FASErrorLoadLiveness = -104,
+    FASErrorInference = -105,
     FASErrorModelsNotFound = -200,
     FASErrorUnsupportedPixelFormat = -201,
     FASErrorCameraPermissionDenied = -300,
     FASErrorCameraUnavailable = -301,
+    FASErrorPhoto = -302,
 };
 
 /// EXIF orientation describing how to turn the buffer into an upright image.
@@ -69,6 +72,24 @@ typedef NS_ENUM(NSInteger, FASPixelFormat) {
 
 @end
 
+/// Follows one face across the frames of one camera session (C++ LivenessTracker).
+/// Not thread-safe: use it from one queue.
+@interface FASLivenessTracker : NSObject
+- (void)reset;
+@end
+
+/// One analysed camera frame.
+@interface FASFrameAnalysis : NSObject
+/// Largest face, nil when there is none.
+@property (nonatomic, readonly, nullable) FASFace *face;
+/// fas::Guidance, see src/index.tsx.
+@property (nonatomic, readonly) NSInteger guidance;
+@property (nonatomic, readonly) NSInteger consecutiveLiveFrames;
+@property (nonatomic, readonly, getter=isVerified) BOOL verified;
+/// YES on exactly one frame per verification.
+@property (nonatomic, readonly) BOOL newlyVerified;
+@end
+
 /// Face detection + liveness engine. All methods are thread-safe (calls are serialized).
 @interface FASEngine : NSObject
 
@@ -104,6 +125,14 @@ typedef NS_ENUM(NSInteger, FASPixelFormat) {
                                               orientation:(FASImageOrientation)orientation
                                                     error:(NSError **)error
     NS_SWIFT_NAME(detectFaces(in:orientation:));
+
+/// Analyses a 32BGRA camera frame that is already upright and updates `tracker`, which is
+/// reset if the frame fails.
+- (nullable FASFrameAnalysis *)analyzePixelBuffer:(CVPixelBufferRef)pixelBuffer
+                                          tracker:(FASLivenessTracker *)tracker
+                                        threshold:(float)threshold
+                               requiredLiveFrames:(NSInteger)requiredLiveFrames
+                                            error:(NSError **)error;
 
 /// Detects faces in a still image (its `imageOrientation` is honoured).
 /// Returned bounds are in pixels of the upright image (`image.size * image.scale`).

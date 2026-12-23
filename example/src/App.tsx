@@ -58,7 +58,7 @@ export default function App() {
           ? { title: 'Real face', color: '#34C759' }
           : face.isLive
             ? { title: 'Checking…', color: '#0A84FF' }
-            : { title: 'Spoof detected', color: '#FF3B30' };
+            : { title: 'Not live', color: '#FF3B30' };
 
   return (
     <View style={styles.container}>
@@ -66,13 +66,14 @@ export default function App() {
         style={StyleSheet.absoluteFill}
         livenessThreshold={threshold}
         requiredLiveFrames={REQUIRED_LIVE_FRAMES}
+        capturePhoto
         onResult={(r) => {
           setResult(r);
           if (!r.face?.isLive) setVerified(false);
         }}
         onVerified={(r) => {
           setVerified(true);
-          console.log('face_liveness verified', r.face?.livenessScore);
+          console.log('face_liveness verified', r.face?.livenessScore, r.photo);
         }}
         onError={setError}
       />
@@ -109,7 +110,8 @@ export default function App() {
         </View>
         <Text style={styles.caption}>
           Threshold {threshold.toFixed(3)} ·{' '}
-          {Math.round(result?.processingTimeMs ?? 0)} ms / frame
+          {Math.round(result?.processingTimeMs ?? 0)} ms / frame ·{' '}
+          {result?.guidance ?? ''}
         </Text>
         <Text style={styles.caption}>{selfTest}</Text>
       </View>

@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 import {
   codegenNativeComponent,
   type CodegenTypes,
@@ -24,6 +25,12 @@ export type NativeLivenessResultEvent = Readonly<{
   processingTimeMs: CodegenTypes.Float;
   consecutiveLiveFrames: CodegenTypes.Int32;
   isVerified: boolean;
+  /** Index into GUIDANCE in index.tsx. */
+  guidance: CodegenTypes.Int32;
+  /** Only set by onVerified with capturePhoto. Empty otherwise. */
+  photoUri: string;
+  /** Left edge of the face in the photo; the rest of the box is boundsY/Width/Height. */
+  photoFaceX: CodegenTypes.Float;
 }>;
 
 export type NativeCameraErrorEvent = Readonly<{
@@ -37,6 +44,7 @@ interface NativeProps extends ViewProps {
   requiredLiveFrames?: CodegenTypes.WithDefault<CodegenTypes.Int32, 8>;
   cameraPosition?: CodegenTypes.WithDefault<'front' | 'back', 'front'>;
   showFaceOverlay?: CodegenTypes.WithDefault<boolean, true>;
+  capturePhoto?: CodegenTypes.WithDefault<boolean, false>;
   onLivenessResult?: CodegenTypes.DirectEventHandler<NativeLivenessResultEvent>;
   onVerified?: CodegenTypes.DirectEventHandler<NativeLivenessResultEvent>;
   onCameraError?: CodegenTypes.DirectEventHandler<NativeCameraErrorEvent>;

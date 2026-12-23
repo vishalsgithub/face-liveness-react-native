@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 //  FASEngine.mm
 //  FaceAntiSpoofing
@@ -5,10 +6,13 @@
 
 #import "FASEngine.h"
 
+#import <QuartzCore/QuartzCore.h>
+
 #include <mutex>
 #include <vector>
 
 #include "fas/face_anti_spoofing.h"
+#include "fas/liveness_tracker.h"
 
 NSErrorDomain const FASErrorDomain = @"FASErrorDomain";
 
@@ -27,6 +31,7 @@ static NSString *FASMessageForStatus(int status) {
         case fas::kErrorInvalidConfig: return @"Invalid liveness model config.";
         case fas::kErrorLoadDetector: return @"Failed to load the face detection model.";
         case fas::kErrorLoadLiveness: return @"Failed to load the liveness models.";
+        case fas::kErrorInference: return @"Inference failed.";
         default: return [NSString stringWithFormat:@"Engine error %d.", status];
     }
 }
@@ -50,6 +55,32 @@ static NSString *FASMessageForStatus(int status) {
     return [NSString stringWithFormat:@"<FASFace bounds=%@ detection=%.3f liveness=%.4f live=%@>",
                                       NSStringFromCGRect(_bounds), _detectionConfidence,
                                       _livenessScore, _live ? @"YES" : @"NO"];
+}
+
+@end
+
+@implementation FASLivenessTracker {
+    @public
+    fas::LivenessTracker _tracker;
+}
+
+- (void)reset {
+    _tracker.Reset();
+}
+
+@end
+
+@implementation FASFrameAnalysis
+
+- (instancetype)initWithFace:(FASFace *)face result:(const fas::TrackerResult &)result {
+    if ((self = [super init])) {
+        _face = face;
+        _guidance = (NSInteger)result.guidance;
+        _consecutiveLiveFrames = result.consecutive;
+        _verified = result.verified;
+        _newlyVerified = result.newly_verified;
+    }
+    return self;
 }
 
 @end
@@ -230,9 +261,64 @@ static NSString *FASMessageForStatus(int status) {
     return faces;
 }
 
+- (FASFrameAnalysis *)analyzePixelBuffer:(CVPixelBufferRef)pixelBuffer
+                                 tracker:(FASLivenessTracker *)tracker
+                               threshold:(float)threshold
+                      requiredLiveFrames:(NSInteger)requiredLiveFrames
+                                   error:(NSError **)error {
+    if (!pixelBuffer || CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_32BGRA) {
+        [tracker reset];
+        if (error) *error = FASMakeError(FASErrorUnsupportedPixelFormat, @"A 32BGRA pixel buffer is required.");
+        return nil;
+    }
+
+    CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    fas::Image image;
+    image.data = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pixelBuffer));
+    image.width = (int)CVPixelBufferGetWidth(pixelBuffer);
+    image.height = (int)CVPixelBufferGetHeight(pixelBuffer);
+    image.stride = (int)CVPixelBufferGetBytesPerRow(pixelBuffer);
+    image.format = fas::PixelFormat::kBGRA;
+
+    fas::FrameInfo info;
+    int status;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _engine.face_detector().SetMinFaceSize((int)self.minFaceSize);
+        _engine.face_detector().SetThreshold(self.faceDetectionThreshold);
+        _engine.SetNumThreads((int)MAX(1, self.numThreads));
+        status = _engine.DetectFrame(image, info);
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    if (status != fas::kOk) {
+        [tracker reset];
+        if (error) *error = FASMakeError(status, FASMessageForStatus(status));
+        return nil;
+    }
+
+    const int64_t nowMs = (int64_t)(CACurrentMediaTime() * 1000.0);
+    const fas::TrackerResult result =
+        tracker->_tracker.Update(info, threshold, (int)requiredLiveFrames, nowMs);
+    FASFace *face;
+    if (info.has_face) {
+        const fas::FaceBox &box = info.face.box;
+        face = [[FASFace alloc] initWithBounds:CGRectMake(box.x1, box.y1, box.x2 - box.x1 + 1, box.y2 - box.y1 + 1)
+                           detectionConfidence:box.confidence
+                                 livenessScore:info.face.liveness
+                                          live:result.live];
+    }
+    return [[FASFrameAnalysis alloc] initWithFace:face result:result];
+}
+
 - (NSArray<FASFace *> *)detectFacesInImage:(UIImage *)image error:(NSError **)error {
-    const size_t width = (size_t)llround(image.size.width * image.scale);
-    const size_t height = (size_t)llround(image.size.height * image.scale);
+    // Full-size camera photos need a lot of memory and gain nothing: the models look at
+    // 192 px and 80 px versions. Bounds are scaled back to the original below.
+    const CGFloat fullWidth = image.size.width * image.scale;
+    const CGFloat fullHeight = image.size.height * image.scale;
+    const CGFloat reduce = MIN(1.0, 2048.0 / MAX(1.0, MAX(fullWidth, fullHeight)));
+    const size_t width = (size_t)llround(fullWidth * reduce);
+    const size_t height = (size_t)llround(fullHeight * reduce);
     if (width == 0 || height == 0) {
         if (error) *error = FASMakeError(FASErrorInvalidImage, @"Image is empty.");
         return nil;
@@ -255,13 +341,24 @@ static NSString *FASMessageForStatus(int status) {
     UIGraphicsPopContext();
     CGContextRelease(context);
 
-    return [self detectFacesInBytes:pixels.data()
-                              width:width
-                             height:height
-                        bytesPerRow:width * 4
-                        pixelFormat:FASPixelFormatRGBA
-                        orientation:FASImageOrientationUp
-                              error:error];
+    NSArray<FASFace *> *faces = [self detectFacesInBytes:pixels.data()
+                                                   width:width
+                                                  height:height
+                                             bytesPerRow:width * 4
+                                             pixelFormat:FASPixelFormatRGBA
+                                             orientation:FASImageOrientationUp
+                                                   error:error];
+    if (!faces || reduce >= 1.0) return faces;
+    NSMutableArray<FASFace *> *scaled = [NSMutableArray arrayWithCapacity:faces.count];
+    for (FASFace *face in faces) {
+        CGRect b = face.bounds;
+        [scaled addObject:[[FASFace alloc] initWithBounds:CGRectMake(b.origin.x / reduce, b.origin.y / reduce,
+                                                                     b.size.width / reduce, b.size.height / reduce)
+                                      detectionConfidence:face.detectionConfidence
+                                            livenessScore:face.livenessScore
+                                                     live:face.isLive]];
+    }
+    return scaled;
 }
 
 @end

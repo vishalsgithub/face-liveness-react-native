@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 // C API of the face liveness engine, called from Dart through dart:ffi.
 //
 // The engine is not thread-safe: use one engine per thread (the Dart side owns
@@ -61,6 +62,30 @@ FL_EXPORT int32_t fl_detect_yuv420(void* engine, const uint8_t* y, const uint8_t
                                    int32_t y_row_stride, int32_t uv_row_stride,
                                    int32_t uv_pixel_stride, int32_t orientation,
                                    int32_t all_faces, FlFace* out, int32_t max_faces);
+
+// --- Camera frames with tracking ---
+
+typedef struct {
+    int32_t has_face;
+    FlFace face;
+    int32_t guidance;  // fas::Guidance
+    int32_t live;
+    int32_t consecutive;
+    int32_t verified;
+    int32_t newly_verified;
+} FlFrame;
+
+FL_EXPORT void* fl_tracker_create(void);
+FL_EXPORT void fl_tracker_destroy(void* tracker);
+FL_EXPORT void fl_tracker_reset(void* tracker);
+
+// Analyses one YUV_420_888 frame and updates the tracker. Returns 0 or a negative error
+// code; the tracker is reset on error, so a broken frame never counts.
+FL_EXPORT int32_t fl_analyze_yuv420(void* engine, void* tracker, const uint8_t* y, const uint8_t* u,
+                                    const uint8_t* v, int32_t width, int32_t height,
+                                    int32_t y_row_stride, int32_t uv_row_stride,
+                                    int32_t uv_pixel_stride, int32_t orientation, float threshold,
+                                    int32_t required_frames, int64_t now_ms, FlFrame* out);
 
 #ifdef __cplusplus
 }

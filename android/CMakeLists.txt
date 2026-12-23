@@ -1,3 +1,4 @@
+# Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 # Builds libface_liveness_rn.so (invoked by android/build.gradle).
 # iOS builds the engine through FaceLiveness.podspec.
 
@@ -57,6 +58,7 @@ add_library(face_liveness_rn SHARED
   src/main/cpp/face_liveness_jni.cpp
   ${FL_CPP_DIR}/face_liveness.cpp
   ${FL_CPP_DIR}/core/src/face_anti_spoofing.cpp
+  ${FL_CPP_DIR}/core/src/liveness_tracker.cpp
 )
 
 target_include_directories(face_liveness_rn PRIVATE

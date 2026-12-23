@@ -1,5 +1,7 @@
 # @solankivishal/react-native-face-liveness
 
+> Fork of [vishalsgithub/face-liveness-react-native](https://github.com/vishalsgithub/face-liveness-react-native) 1.1.0. See [CHANGELOG.md](CHANGELOG.md).
+
 [![npm](https://img.shields.io/npm/v/@solankivishal/react-native-face-liveness.svg)](https://www.npmjs.com/package/@solankivishal/react-native-face-liveness)
 
 On-device **face liveness (anti-spoofing) detection** for React Native. It checks whether the face in front of the camera is real or a presentation attack (printed photo, screen replay, mask) from ordinary camera frames. The user doesn't have to blink or turn their head, and nothing leaves the device.
@@ -71,13 +73,32 @@ import { FaceLivenessCamera } from '@solankivishal/react-native-face-liveness';
 | `requiredLiveFrames` | `8` | Consecutive live frames before `onVerified` is called |
 | `cameraPosition` | `'front'` | `'front'` or `'back'` |
 | `showFaceOverlay` | `true` | Draw a green or red box around the face |
+| `capturePhoto` | `false` | Save the verified frame and return it as `photo` in `onVerified` |
 | `active` | `true` | Set to `false` to pause the camera without unmounting |
 
 Each `LivenessResult` contains:
 - `face`: `{ bounds, frameInView, livenessScore, detectionConfidence, isLive }`, or `null` when no face is visible. `bounds` is in pixels of the upright frame; `frameInView` is in view coordinates.
+- `guidance`: `'ok'` when the frame counts, otherwise `no-face`, `multiple-faces`, `move-closer`, `move-back`, `center-face`, `too-dark`, `too-bright` or `not-live`.
 - `isVerified`, `consecutiveLiveFrames`, `imageSize` and `processingTimeMs`.
 
-`onError` codes are `permission-denied`, `camera-unavailable` and `engine-error`.
+`onError` codes are `permission-denied`, `camera-unavailable`, `engine-error` and `photo-error`.
+
+### Verified photo
+
+```tsx
+<FaceLivenessCamera
+  style={{ flex: 1 }}
+  capturePhoto
+  onVerified={({ photo }) => {
+    if (!photo) return; // saving failed, see onError
+    upload(photo.uri); // then delete the file
+  }}
+/>
+```
+
+`photo` is `{ uri, width, height, faceBounds }`: a JPEG of the exact frame that completed the check, upright and not mirrored, usually 480 x 640. It is written to the app's private cache and is not deleted for you.
+
+The tracker follows a position, not an identity. Match the photo on your server, and remember that a modified app can send any photo it likes.
 
 The camera pauses automatically when the app goes to the background.
 
