@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 // Platform-agnostic silent face anti-spoofing engine.
 //
@@ -82,6 +83,17 @@ struct Face {
     float liveness = -1.f;
 };
 
+/** One camera frame, summarised for LivenessTracker. */
+struct FrameInfo {
+    int width = 0;   // upright size
+    int height = 0;
+    bool has_face = false;
+    Face face;       // largest face
+    bool multiple_faces = false;  // another face of comparable size is visible
+    float face_luma = 0.f;        // mean brightness of the face centre, 0..255
+    float clipped = 0.f;          // fraction of overexposed pixels there, 0..1
+};
+
 enum Status {
     kOk = 0,
     kErrorNotLoaded = -100,
@@ -89,6 +101,7 @@ enum Status {
     kErrorInvalidConfig = -102,
     kErrorLoadDetector = -103,
     kErrorLoadLiveness = -104,
+    kErrorInference = -105,
 };
 
 /** Parses the `live/config.json` shipped with the models. Returns an empty list on error. */
@@ -147,7 +160,7 @@ public:
 
     void SetNumThreads(int num_threads) { num_threads_ = num_threads; }
 
-    /** Returns the averaged real-face probability of all models for `box`. */
+    /** Returns the averaged real-face probability of all models for `box`, or a negative Status. */
     float Detect(const UprightImage& image, const FaceBox& box);
 
 private:
@@ -184,7 +197,11 @@ public:
      */
     int Detect(const Image& image, std::vector<Face>& faces, bool all_faces = false);
 
+    /** Same as Detect for the largest face, plus what LivenessTracker needs. */
+    int DetectFrame(const Image& image, FrameInfo& info);
+
 private:
+    std::vector<Face> frame_faces_;
     FaceDetector face_detector_;
     LivenessDetector liveness_detector_;
     UprightImage upright_;

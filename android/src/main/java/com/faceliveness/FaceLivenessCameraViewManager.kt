@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 package com.faceliveness
 
 import com.facebook.react.bridge.Arguments
@@ -69,6 +70,11 @@ class FaceLivenessCameraViewManager : SimpleViewManager<FaceLivenessCameraView>(
     view.showFaceOverlay = value
   }
 
+  @ReactProp(name = "capturePhoto", defaultBoolean = false)
+  override fun setCapturePhoto(view: FaceLivenessCameraView, value: Boolean) {
+    view.capturePhoto = value
+  }
+
   override fun getExportedCustomDirectEventTypeConstants(): MutableMap<String, Any> = mutableMapOf(
     EVENT_RESULT to mapOf("registrationName" to "onLivenessResult"),
     EVENT_VERIFIED to mapOf("registrationName" to "onVerified"),
@@ -111,6 +117,10 @@ class FaceLivenessCameraViewManager : SimpleViewManager<FaceLivenessCameraView>(
         putDouble("processingTimeMs", r.processingTimeMs.toDouble())
         putInt("consecutiveLiveFrames", r.consecutiveLiveFrames)
         putBoolean("isVerified", r.isVerified)
+        putInt("guidance", r.guidance)
+        putString("photoUri", r.photoUri)
+        // The photo is the analysed frame, so the face is at the same place.
+        putDouble("photoFaceX", (face?.bounds?.left ?: 0f).toDouble())
       }
     }
 

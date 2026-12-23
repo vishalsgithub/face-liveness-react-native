@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 package com.faceliveness
 
 import android.content.Context
@@ -10,6 +11,16 @@ data class DetectedFace(
   val bounds: RectF,
   val detectionConfidence: Float,
   val livenessScore: Float,
+)
+
+/** One analysed camera frame. */
+data class FrameAnalysis(
+  val face: DetectedFace?,
+  val guidance: Int,
+  val isLive: Boolean,
+  val consecutiveLiveFrames: Int,
+  val isVerified: Boolean,
+  val newlyVerified: Boolean,
 )
 
 class LivenessEngineException(val code: Int, message: String) : Exception(message)
@@ -31,6 +42,45 @@ class NativeEngine private constructor(private var handle: Long) {
     nativeDetectYuv420(handle, y, u, v, width, height, yRowStride, uvRowStride, uvPixelStride,
       orientation, allFaces)
   )
+
+  /**
+   * Follows one face across the frames of one camera session (C++ LivenessTracker).
+   * Only used from that session's analysis thread; [close] it there too.
+   */
+  class Tracker : AutoCloseable {
+    internal var handle: Long = nativeTrackerCreate()
+      private set
+
+    fun reset() { if (handle != 0L) nativeTrackerReset(handle) }
+
+    override fun close() {
+      if (handle != 0L) nativeTrackerDestroy(handle)
+      handle = 0L
+    }
+  }
+
+  /** Analyses a camera frame and updates [tracker], which is reset if the frame fails. */
+  @Synchronized
+  fun analyzeYuv420(
+    tracker: Tracker,
+    y: ByteBuffer, u: ByteBuffer, v: ByteBuffer,
+    width: Int, height: Int, yRowStride: Int, uvRowStride: Int, uvPixelStride: Int,
+    orientation: Int, threshold: Float, requiredFrames: Int, nowMs: Long,
+  ): FrameAnalysis {
+    val r = nativeAnalyzeYuv420(handle, tracker.handle, y, u, v, width, height, yRowStride,
+      uvRowStride, uvPixelStride, orientation, threshold, requiredFrames, nowMs)
+      ?: throw LivenessEngineException(-1, "Detection failed.")
+    val status = r[0].toInt()
+    if (status != 0) throw LivenessEngineException(status, messageFor(status))
+    return FrameAnalysis(
+      face = if (r[1] != 0f) DetectedFace(RectF(r[2], r[3], r[4] + 1, r[5] + 1), r[6], r[7]) else null,
+      guidance = r[8].toInt(),
+      isLive = r[9] != 0f,
+      consecutiveLiveFrames = r[10].toInt(),
+      isVerified = r[11] != 0f,
+      newlyVerified = r[12] != 0f,
+    )
+  }
 
   /** [pixels] must be a direct buffer of RGBA bytes. */
   @Synchronized
@@ -117,6 +167,7 @@ class NativeEngine private constructor(private var handle: Long) {
       -102 -> "Invalid liveness model config."
       -103 -> "Failed to load the face detection model."
       -104 -> "Failed to load the liveness models."
+      -105 -> "Inference failed."
       else -> "Engine error $code."
     }
 
@@ -135,6 +186,14 @@ class NativeEngine private constructor(private var handle: Long) {
       handle: Long, y: ByteBuffer, u: ByteBuffer, v: ByteBuffer,
       width: Int, height: Int, yRowStride: Int, uvRowStride: Int, uvPixelStride: Int,
       orientation: Int, allFaces: Boolean,
+    ): FloatArray?
+    @JvmStatic private external fun nativeTrackerCreate(): Long
+    @JvmStatic private external fun nativeTrackerDestroy(tracker: Long)
+    @JvmStatic private external fun nativeTrackerReset(tracker: Long)
+    @JvmStatic private external fun nativeAnalyzeYuv420(
+      handle: Long, tracker: Long, y: ByteBuffer, u: ByteBuffer, v: ByteBuffer,
+      width: Int, height: Int, yRowStride: Int, uvRowStride: Int, uvPixelStride: Int,
+      orientation: Int, threshold: Float, requiredFrames: Int, nowMs: Long,
     ): FloatArray?
     @JvmStatic private external fun nativeDetectRgba(
       handle: Long, pixels: ByteBuffer, width: Int, height: Int, bytesPerRow: Int,

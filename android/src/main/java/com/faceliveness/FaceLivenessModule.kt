@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 package com.faceliveness
 
 import android.graphics.Bitmap
@@ -27,9 +28,14 @@ class FaceLivenessModule(reactContext: ReactApplicationContext) :
         val orientation = open(path).use { ExifInterface(it) }
           .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
           .coerceIn(1, 8)
+        // Full-size camera photos need 100 MB or more of memory and gain nothing: the models
+        // look at 192 px and 80 px versions.
+        val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        open(path).use { BitmapFactory.decodeStream(it, null, size) }
         val bitmap = open(path).use {
           BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = sampleSize(size.outWidth, size.outHeight)
           })
         } ?: throw IllegalArgumentException("Could not read an image at $path")
 
@@ -37,15 +43,21 @@ class FaceLivenessModule(reactContext: ReactApplicationContext) :
         val pixels = ByteBuffer.allocateDirect(bitmap.rowBytes * bitmap.height)
         bitmap.copyPixelsToBuffer(pixels)
         val faces = engine.detectRgba(pixels, bitmap.width, bitmap.height, bitmap.rowBytes, orientation, allFaces)
+        val bitmapW = bitmap.width
+        val bitmapH = bitmap.height
         bitmap.recycle()
 
+        // Report bounds in pixels of the original photo.
+        val swap = orientation >= 5
+        val scaleX = if (swap) size.outHeight / bitmapH.toDouble() else size.outWidth / bitmapW.toDouble()
+        val scaleY = if (swap) size.outWidth / bitmapW.toDouble() else size.outHeight / bitmapH.toDouble()
         val result = Arguments.createArray()
         for (face in faces) {
           result.pushMap(Arguments.createMap().apply {
-            putDouble("x", face.bounds.left.toDouble())
-            putDouble("y", face.bounds.top.toDouble())
-            putDouble("width", face.bounds.width().toDouble())
-            putDouble("height", face.bounds.height().toDouble())
+            putDouble("x", face.bounds.left * scaleX)
+            putDouble("y", face.bounds.top * scaleY)
+            putDouble("width", face.bounds.width() * scaleX)
+            putDouble("height", face.bounds.height() * scaleY)
             putDouble("detectionConfidence", face.detectionConfidence.toDouble())
             putDouble("livenessScore", face.livenessScore.toDouble())
             putBoolean("isLive", face.livenessScore >= livenessThreshold)
@@ -56,6 +68,8 @@ class FaceLivenessModule(reactContext: ReactApplicationContext) :
         promise.reject("engine-error", e.message, e)
       } catch (e: Exception) {
         promise.reject("invalid-image", e.message ?: "Could not read the image.", e)
+      } catch (e: OutOfMemoryError) {
+        promise.reject("out-of-memory", "The image is too large to process.", e)
       }
     }
   }
@@ -86,6 +100,15 @@ class FaceLivenessModule(reactContext: ReactApplicationContext) :
 
   companion object {
     const val NAME = "FaceLiveness"
+    private const val MAX_IMAGE_SIDE = 2048
+
+    /** Smallest power of two that brings the longer side down to MAX_IMAGE_SIDE. */
+    internal fun sampleSize(width: Int, height: Int): Int {
+      var sample = 1
+      while (maxOf(width, height) / sample > MAX_IMAGE_SIDE) sample *= 2
+      return sample
+    }
+
     private val executor = Executors.newSingleThreadExecutor()
   }
 }

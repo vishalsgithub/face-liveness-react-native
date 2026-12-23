@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 //  FASLivenessCameraView.h
 //  FaceAntiSpoofing
@@ -25,6 +26,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) CGSize imageSize;
 /// Inference time in seconds.
 @property (nonatomic, readonly) NSTimeInterval processingTime;
+/// Guidance, live frame count and verification state.
+@property (nonatomic, readonly) FASFrameAnalysis *analysis;
+/// Upright, unmirrored JPEG of this frame. Only set on the frame that completed the check,
+/// when `capturesPhoto` is YES. The receiver owns the file.
+@property (nonatomic, readonly, nullable) NSURL *photoURL;
+/// Left edge of the face in the photo (`face.bounds` refers to the mirrored preview frame).
+@property (nonatomic, readonly) CGFloat photoFaceX;
 
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -50,6 +58,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Camera to use. Default `AVCaptureDevicePositionFront`. Changes apply on the next `start`.
 @property (nonatomic) AVCaptureDevicePosition cameraPosition;
+
+/// Read on the camera queue, so these are atomic.
+@property (atomic) float livenessThreshold;
+@property (atomic) NSInteger requiredLiveFrames;
+@property (atomic) BOOL capturesPhoto;
 
 /// Draws a rectangle around the detected face. Default YES.
 @property (nonatomic) IBInspectable BOOL showsFaceOverlay;

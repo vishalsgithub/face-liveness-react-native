@@ -1,12 +1,16 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 package com.faceliveness
 
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.net.Uri
 import android.os.SystemClock
 import android.view.View
 import android.widget.FrameLayout
@@ -24,6 +28,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import android.util.Size
+import java.io.File
+import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -37,6 +44,9 @@ data class FrameResult(
   val isLive: Boolean,
   val consecutiveLiveFrames: Int,
   val isVerified: Boolean,
+  val guidance: Int,
+  /** file:// URI, only set on the frame that completed the check. */
+  val photoUri: String,
 )
 
 interface FaceLivenessCameraListener {
@@ -60,8 +70,10 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
     set(value) { field = value; updateRunning() }
   var hostResumed = true
     set(value) { field = value; updateRunning() }
-  var livenessThreshold = NativeEngine.DEFAULT_LIVENESS_THRESHOLD
-  var requiredLiveFrames = 8
+  // Written on the main thread, read on the analysis thread.
+  @Volatile var livenessThreshold = NativeEngine.DEFAULT_LIVENESS_THRESHOLD
+  @Volatile var requiredLiveFrames = 8
+  @Volatile var capturePhoto = false
   var useFrontCamera = true
     set(value) {
       if (field == value) return
@@ -85,9 +97,13 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
   private var running = false
   private var attached = false
 
-  // Touched on the analysis thread only.
-  private var consecutiveLive = 0
-  private var verifiedNotified = false
+  /** State of one camera run. A new one per start, so late frames can't leak into the next. */
+  private class Session {
+    val tracker = NativeEngine.Tracker()
+    var failures = 0
+    @Volatile var reported = false
+  }
+  private var session: Session? = null
 
   override val lifecycle: Lifecycle get() = lifecycleRegistry
 
@@ -144,18 +160,18 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
       return
     }
     running = true
-    resetVerification()
     lifecycleRegistry.currentState = Lifecycle.State.RESUMED
 
     val future = ProcessCameraProvider.getInstance(context)
     future.addListener({
-      if (!running) return@addListener
+      // Stopped meanwhile, or a quick stop + start already bound the camera.
+      if (!running || session != null) return@addListener
       try {
         val provider = future.get()
         cameraProvider = provider
         bindUseCases(provider)
       } catch (e: Exception) {
-        running = false
+        stopCamera()
         listener?.onError(this, "camera-unavailable", e.message ?: "Could not start the camera.")
       }
     }, ContextCompat.getMainExecutor(context))
@@ -194,7 +210,9 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
       .build()
 
     val executor = Executors.newSingleThreadExecutor().also { analysisExecutor = it }
-    newAnalysis.setAnalyzer(executor) { image -> analyze(image, mirrored) }
+    val newSession = Session()
+    session = newSession
+    newAnalysis.setAnalyzer(executor) { image -> analyze(image, mirrored, newSession) }
 
     provider.unbind(*listOfNotNull(preview, analysis).toTypedArray())
     provider.bindToLifecycle(this, selector, newPreview, newAnalysis)
@@ -210,7 +228,13 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
     analysis?.clearAnalyzer()
     preview = null
     analysis = null
-    analysisExecutor?.shutdown()
+    // Freed on its own thread, after any frame still being analysed.
+    val oldSession = session
+    session = null
+    analysisExecutor?.let { executor ->
+      if (oldSession != null) executor.execute { oldSession.tracker.close() }
+      executor.shutdown()
+    }
     analysisExecutor = null
     if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
       lifecycleRegistry.currentState = Lifecycle.State.CREATED
@@ -218,54 +242,104 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
     overlay.update(null, false)
   }
 
-  private fun resetVerification() {
-    consecutiveLive = 0
-    verifiedNotified = false
-  }
-
-  private fun analyze(image: ImageProxy, mirrored: Boolean) {
+  private fun analyze(image: ImageProxy, mirrored: Boolean, session: Session) {
     try {
       val engine = try {
         NativeEngine.shared(context)
       } catch (e: Exception) {
-        post { listener?.onError(this, "engine-error", e.message ?: "Failed to load the models.") }
+        reportOnce(session, e.message ?: "Failed to load the models.")
         return
       }
       val rotation = image.imageInfo.rotationDegrees
       val planes = image.planes
       val begin = SystemClock.elapsedRealtimeNanos()
-      val faces = engine.detectYuv420(
+      val analysis = engine.analyzeYuv420(
+        session.tracker,
         planes[0].buffer, planes[1].buffer, planes[2].buffer,
         image.width, image.height,
         planes[0].rowStride, planes[1].rowStride, planes[1].pixelStride,
         NativeEngine.orientationForRotation(rotation),
+        livenessThreshold, requiredLiveFrames, SystemClock.elapsedRealtime(),
       )
       val elapsedMs = (SystemClock.elapsedRealtimeNanos() - begin) / 1_000_000f
+      session.failures = 0
 
       val swap = rotation == 90 || rotation == 270
       val uprightW = if (swap) image.height else image.width
       val uprightH = if (swap) image.width else image.height
-      val face = faces.firstOrNull()
-      val live = face != null && face.livenessScore >= livenessThreshold
-      if (live) consecutiveLive++ else { consecutiveLive = 0; verifiedNotified = false }
-      val verified = consecutiveLive >= requiredLiveFrames
-      val notifyVerified = verified && !verifiedNotified
-      if (notifyVerified) verifiedNotified = true
-      val consecutive = consecutiveLive
 
-      post {
-        if (!running) return@post
-        val frame = face?.let { toViewRect(it.bounds, uprightW, uprightH, mirrored) }
-        overlay.update(frame, live)
-        val result = FrameResult(face, frame, uprightW, uprightH, elapsedMs, live, consecutive, verified)
-        listener?.onResult(this, result)
-        if (notifyVerified) listener?.onVerified(this, result)
+      // Saved from the frame that completed the check, before it is closed: there is no
+      // moment between the check and the photo in which the face could be swapped.
+      var photo: File? = null
+      var photoError: String? = null
+      if (analysis.newlyVerified && capturePhoto) {
+        try {
+          photo = savePhoto(image, rotation)
+        } catch (e: Exception) {
+          photoError = e.message ?: "Could not save the photo."
+        } catch (e: OutOfMemoryError) {
+          photoError = "Not enough memory to save the photo."
+        }
       }
+
+      val savedPhoto = photo
+      val saveError = photoError
+      val posted = post {
+        // Stopped or restarted meanwhile: nobody will receive this photo.
+        if (!running || this.session !== session) {
+          savedPhoto?.delete()
+          return@post
+        }
+        val face = analysis.face
+        val frame = face?.let { toViewRect(it.bounds, uprightW, uprightH, mirrored) }
+        overlay.update(frame, analysis.isLive)
+        val result = FrameResult(
+          face, frame, uprightW, uprightH, elapsedMs, analysis.isLive,
+          analysis.consecutiveLiveFrames, analysis.isVerified, analysis.guidance,
+          savedPhoto?.let { Uri.fromFile(it).toString() } ?: "",
+        )
+        listener?.onResult(this, result)
+        if (saveError != null) listener?.onError(this, "photo-error", saveError)
+        if (analysis.newlyVerified) listener?.onVerified(this, result)
+      }
+      if (!posted) savedPhoto?.delete()
     } catch (e: Exception) {
-      // A bad frame should not stop the stream.
+      // One bad frame should not stop the stream, but it must not count either, and a
+      // stream of them has to be reported instead of leaving the user waiting.
+      session.tracker.reset()
+      if (++session.failures >= MAX_FAILURES) reportOnce(session, e.message ?: "Detection failed.")
     } finally {
       image.close()
     }
+  }
+
+  private fun reportOnce(session: Session, message: String) {
+    if (session.reported) return
+    session.reported = true
+    post { if (this.session === session) listener?.onError(this, "engine-error", message) }
+  }
+
+  /** Writes the frame as an upright, unmirrored JPEG in the app's private cache. */
+  private fun savePhoto(image: ImageProxy, rotation: Int): File {
+    val raw = image.toBitmap()
+    val upright = if (rotation == 0) raw else Bitmap.createBitmap(
+      raw, 0, 0, raw.width, raw.height, Matrix().apply { postRotate(rotation.toFloat()) }, true,
+    )
+    val dir = File(context.cacheDir, PHOTO_DIR)
+    if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create the photo folder.")
+    val file = File(dir, "${UUID.randomUUID()}.jpg")
+    try {
+      file.outputStream().use {
+        if (!upright.compress(Bitmap.CompressFormat.JPEG, 95, it)) throw IOException("Could not encode the photo.")
+      }
+    } catch (e: Exception) {
+      file.delete()
+      throw e
+    } finally {
+      if (upright !== raw) upright.recycle()
+      raw.recycle()
+    }
+    return file
   }
 
   /** Maps an upright-image rect to view pixels for PreviewView's FILL_CENTER (+ mirroring). */
@@ -276,6 +350,11 @@ class FaceLivenessCameraView(context: Context) : FrameLayout(context), Lifecycle
     val left = if (mirrored) imageW - bounds.right else bounds.left
     val right = if (mirrored) imageW - bounds.left else bounds.right
     return RectF(left * scale + dx, bounds.top * scale + dy, right * scale + dx, bounds.bottom * scale + dy)
+  }
+
+  companion object {
+    const val PHOTO_DIR = "face_liveness_photos"
+    private const val MAX_FAILURES = 10
   }
 
   private inner class OverlayView(context: Context) : View(context) {

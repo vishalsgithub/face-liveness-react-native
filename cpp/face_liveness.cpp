@@ -1,9 +1,11 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 #include "face_liveness.h"
 
 #include <algorithm>
 #include <vector>
 
 #include "fas/face_anti_spoofing.h"
+#include "fas/liveness_tracker.h"
 
 namespace {
 
@@ -24,6 +26,26 @@ int32_t WriteFaces(const std::vector<fas::Face>& faces, FlFace* out, int32_t max
         out[i].liveness = faces[i].liveness;
     }
     return count;
+}
+
+void PackNv21(EngineHandle* handle, const uint8_t* y, const uint8_t* u, const uint8_t* v, int32_t width,
+              int32_t height, int32_t y_row_stride, int32_t uv_row_stride, int32_t uv_pixel_stride) {
+    // Pack the planes into contiguous NV21 (Y, then interleaved V/U).
+    handle->nv21.resize(static_cast<size_t>(width) * height * 3 / 2);
+    uint8_t* dst = handle->nv21.data();
+    for (int32_t row = 0; row < height; ++row) {
+        std::copy(y + static_cast<size_t>(row) * y_row_stride,
+                  y + static_cast<size_t>(row) * y_row_stride + width, dst + static_cast<size_t>(row) * width);
+    }
+    uint8_t* vu = dst + static_cast<size_t>(width) * height;
+    for (int32_t row = 0; row < height / 2; ++row) {
+        const uint8_t* u_row = u + static_cast<size_t>(row) * uv_row_stride;
+        const uint8_t* v_row = v + static_cast<size_t>(row) * uv_row_stride;
+        for (int32_t col = 0; col < width / 2; ++col) {
+            *vu++ = v_row[col * uv_pixel_stride];
+            *vu++ = u_row[col * uv_pixel_stride];
+        }
+    }
 }
 
 }  // namespace
@@ -79,22 +101,54 @@ int32_t fl_detect_yuv420(void* engine, const uint8_t* y, const uint8_t* u, const
     }
     EngineHandle* handle = static_cast<EngineHandle*>(engine);
 
-    // Pack the planes into contiguous NV21 (Y, then interleaved V/U).
-    handle->nv21.resize(static_cast<size_t>(width) * height * 3 / 2);
-    uint8_t* dst = handle->nv21.data();
-    for (int32_t row = 0; row < height; ++row) {
-        std::copy(y + static_cast<size_t>(row) * y_row_stride,
-                  y + static_cast<size_t>(row) * y_row_stride + width, dst + static_cast<size_t>(row) * width);
-    }
-    uint8_t* vu = dst + static_cast<size_t>(width) * height;
-    for (int32_t row = 0; row < height / 2; ++row) {
-        const uint8_t* u_row = u + static_cast<size_t>(row) * uv_row_stride;
-        const uint8_t* v_row = v + static_cast<size_t>(row) * uv_row_stride;
-        for (int32_t col = 0; col < width / 2; ++col) {
-            *vu++ = v_row[col * uv_pixel_stride];
-            *vu++ = u_row[col * uv_pixel_stride];
-        }
-    }
+    PackNv21(handle, y, u, v, width, height, y_row_stride, uv_row_stride, uv_pixel_stride);
     return fl_detect(engine, handle->nv21.data(), width, height, width, FL_FORMAT_NV21,
                      orientation, all_faces, out, max_faces);
+}
+
+void* fl_tracker_create(void) { return new fas::LivenessTracker(); }
+
+void fl_tracker_destroy(void* tracker) { delete static_cast<fas::LivenessTracker*>(tracker); }
+
+void fl_tracker_reset(void* tracker) {
+    if (tracker) static_cast<fas::LivenessTracker*>(tracker)->Reset();
+}
+
+int32_t fl_analyze_yuv420(void* engine, void* tracker, const uint8_t* y, const uint8_t* u, const uint8_t* v,
+                          int32_t width, int32_t height, int32_t y_row_stride, int32_t uv_row_stride,
+                          int32_t uv_pixel_stride, int32_t orientation, float threshold,
+                          int32_t required_frames, int64_t now_ms, FlFrame* out) {
+    if (!engine || !tracker || !out) return fas::kErrorNotLoaded;
+    fas::LivenessTracker* t = static_cast<fas::LivenessTracker*>(tracker);
+    if (!y || !u || !v || width <= 0 || height <= 0 || width % 2 || height % 2) {
+        t->Reset();
+        return fas::kErrorInvalidImage;
+    }
+    EngineHandle* handle = static_cast<EngineHandle*>(engine);
+    PackNv21(handle, y, u, v, width, height, y_row_stride, uv_row_stride, uv_pixel_stride);
+
+    fas::Image image;
+    image.data = handle->nv21.data();
+    image.width = width;
+    image.height = height;
+    image.stride = width;
+    image.format = fas::PixelFormat::kNV21;
+    image.orientation = orientation;
+
+    fas::FrameInfo info;
+    const int ret = handle->engine.DetectFrame(image, info);
+    if (ret != fas::kOk) {
+        t->Reset();
+        return ret;
+    }
+    const fas::TrackerResult r = t->Update(info, threshold, required_frames, now_ms);
+    *out = FlFrame();
+    out->has_face = info.has_face;
+    if (info.has_face) WriteFaces({info.face}, &out->face, 1);
+    out->guidance = static_cast<int32_t>(r.guidance);
+    out->live = r.live;
+    out->consecutive = r.consecutive;
+    out->verified = r.verified;
+    out->newly_verified = r.newly_verified;
+    return fas::kOk;
 }

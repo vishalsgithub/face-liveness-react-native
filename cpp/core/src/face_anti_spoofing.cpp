@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 // Platform-agnostic port of engine/src/main/cpp (detection/face_detector.cpp,
 // live/live.cpp, img_process.cpp). OpenCV has been replaced by ncnn's own
@@ -13,6 +14,8 @@
 #include <cstdlib>
 
 #include <ncnn/net.h>
+
+#include "fas/liveness_tracker.h"
 
 namespace fas {
 
@@ -307,10 +310,12 @@ int FaceDetector::Detect(const UprightImage& image, std::vector<FaceBox>& boxes)
     net_->opt.num_threads = num_threads_;
     ncnn::Extractor extractor = net_->create_extractor();
     extractor.set_light_mode(true);
-    extractor.input(kNetInputName, in);
-
     ncnn::Mat out;
-    extractor.extract(kDetectionOutputName, out);
+    // `out` is legitimately empty when nothing is detected, so only the status is checked.
+    if (extractor.input(kNetInputName, in) != 0 ||
+        extractor.extract(kDetectionOutputName, out) != 0) {
+        return kErrorInference;
+    }
 
     for (int i = 0; i < out.h; ++i) {
         const float* values = out.row(i);
@@ -392,10 +397,11 @@ float LivenessDetector::Detect(const UprightImage& image, const FaceBox& box) {
         nets_[i]->opt.num_threads = num_threads_;
         ncnn::Extractor extractor = nets_[i]->create_extractor();
         extractor.set_light_mode(true);
-        extractor.input(kNetInputName, in);
-
         ncnn::Mat out;
-        extractor.extract(kLivenessOutputName, out);
+        if (extractor.input(kNetInputName, in) != 0 ||
+            extractor.extract(kLivenessOutputName, out) != 0 || out.empty() || out.w < 2) {
+            return static_cast<float>(kErrorInference);
+        }
         confidence += out.row(0)[1];
     }
     return confidence / nets_.size();
@@ -461,7 +467,62 @@ int Engine::Detect(const Image& image, std::vector<Face>& faces, bool all_faces)
         Face face;
         face.box = boxes_[i];
         face.liveness = liveness_detector_.Detect(upright_, boxes_[i]);
+        if (face.liveness < 0.f) {
+            faces.clear();
+            return static_cast<int>(face.liveness);
+        }
         faces.push_back(face);
+    }
+    return kOk;
+}
+
+int Engine::DetectFrame(const Image& image, FrameInfo& info) {
+    info = FrameInfo();
+    const int ret = Detect(image, frame_faces_, false);
+    if (ret != kOk) return ret;
+    info.width = upright_.width();
+    info.height = upright_.height();
+    if (frame_faces_.empty()) return kOk;
+    info.has_face = true;
+    info.face = frame_faces_[0];
+
+    // The detector can return the same face twice, and people in the background are normal:
+    // only a separate face of at least half the size counts.
+    const FaceBox& main = info.face.box;
+    const float main_size = main.x2 - main.x1 + 1;
+    for (size_t i = 1; i < boxes_.size(); ++i) {
+        if (boxes_[i].x2 - boxes_[i].x1 + 1 < main_size * 0.5f) continue;
+        if (BoxOverlap(main, boxes_[i]) > 0.3f) continue;
+        info.multiple_faces = true;
+        break;
+    }
+
+    // Brightness of the middle 60% of the box, sampled about 24 x 24.
+    const int x0 = std::max(0, static_cast<int>(main.x1 + main_size * 0.2f));
+    const int x1 = std::min(info.width - 1, static_cast<int>(main.x2 - main_size * 0.2f));
+    const int y0 = std::max(0, static_cast<int>(main.y1 + main_size * 0.2f));
+    const int y1 = std::min(info.height - 1, static_cast<int>(main.y2 - main_size * 0.2f));
+    const int step = std::max(1, static_cast<int>(main_size * 0.6f / 24));
+    const int channels = upright_.bgr_type() == ncnn::Mat::PIXEL_RGBA2BGR ||
+                                 upright_.bgr_type() == ncnn::Mat::PIXEL_BGRA2BGR
+                             ? 4
+                             : 3;
+    long sum = 0;
+    int count = 0;
+    int clipped = 0;
+    for (int y = y0; y <= y1; y += step) {
+        const uint8_t* row = upright_.data() + static_cast<size_t>(y) * upright_.stride();
+        for (int x = x0; x <= x1; x += step) {
+            const uint8_t* p = row + x * channels;
+            const int luma = (p[0] + p[1] + p[2]) / 3;
+            sum += luma;
+            if (luma >= 250) ++clipped;
+            ++count;
+        }
+    }
+    if (count > 0) {
+        info.face_luma = sum / static_cast<float>(count);
+        info.clipped = clipped / static_cast<float>(count);
     }
     return kOk;
 }

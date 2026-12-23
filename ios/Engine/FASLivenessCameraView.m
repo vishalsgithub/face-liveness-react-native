@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 //
 //  FASLivenessCameraView.m
 //  FaceAntiSpoofing
@@ -7,24 +8,33 @@
 
 #import <QuartzCore/QuartzCore.h>
 
+static const NSInteger kMaxFailures = 10;
+
 @interface FASLivenessResult ()
-- (instancetype)initWithFace:(nullable FASFace *)face
-             faceFrameInView:(CGRect)faceFrameInView
-                   imageSize:(CGSize)imageSize
-              processingTime:(NSTimeInterval)processingTime;
+- (instancetype)initWithAnalysis:(FASFrameAnalysis *)analysis
+                 faceFrameInView:(CGRect)faceFrameInView
+                       imageSize:(CGSize)imageSize
+                  processingTime:(NSTimeInterval)processingTime
+                        photoURL:(nullable NSURL *)photoURL
+                      photoFaceX:(CGFloat)photoFaceX;
 @end
 
 @implementation FASLivenessResult
 
-- (instancetype)initWithFace:(FASFace *)face
-             faceFrameInView:(CGRect)faceFrameInView
-                   imageSize:(CGSize)imageSize
-              processingTime:(NSTimeInterval)processingTime {
+- (instancetype)initWithAnalysis:(FASFrameAnalysis *)analysis
+                 faceFrameInView:(CGRect)faceFrameInView
+                       imageSize:(CGSize)imageSize
+                  processingTime:(NSTimeInterval)processingTime
+                        photoURL:(NSURL *)photoURL
+                      photoFaceX:(CGFloat)photoFaceX {
     if ((self = [super init])) {
-        _face = face;
+        _analysis = analysis;
+        _face = analysis.face;
         _faceFrameInView = faceFrameInView;
         _imageSize = imageSize;
         _processingTime = processingTime;
+        _photoURL = photoURL;
+        _photoFaceX = photoFaceX;
     }
     return self;
 }
@@ -47,6 +57,12 @@
     AVCaptureDevicePosition _configuredPosition;
     // Engine snapshot used on the video queue.
     FASEngine *_activeEngine;
+    FASLivenessTracker *_activeTracker;
+    NSInteger _failures;
+    // Main thread. A new tracker per start, so late frames can't leak into the next run.
+    FASLivenessTracker *_tracker;
+    // Whether the camera should be on, including while the permission prompt is open.
+    BOOL _wantsRunning;
 }
 
 + (Class)layerClass {
@@ -74,6 +90,8 @@
 - (void)commonInit {
     _cameraPosition = AVCaptureDevicePositionFront;
     _showsFaceOverlay = YES;
+    _livenessThreshold = FASEngine.defaultLivenessThreshold;
+    _requiredLiveFrames = 8;
     _liveColor = UIColor.systemGreenColor;
     _spoofColor = UIColor.systemRedColor;
     _videoOrientation = AVCaptureVideoOrientationPortrait;
@@ -119,6 +137,8 @@
 #pragma mark - Public
 
 - (void)start {
+    if (_wantsRunning) return;
+    _wantsRunning = YES;
     switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]) {
         case AVAuthorizationStatusAuthorized:
             [self startSession];
@@ -127,9 +147,14 @@
             [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
                                      completionHandler:^(BOOL granted) {
                                          dispatch_async(dispatch_get_main_queue(), ^{
+                                             // Stopped while the prompt was open.
+                                             if (!self->_wantsRunning) return;
+                                             // Stopped and started again: the camera is already on.
+                                             if (self.running) return;
                                              if (granted) {
                                                  [self startSession];
                                              } else {
+                                                 self->_wantsRunning = NO;
                                                  [self reportError:FASErrorCameraPermissionDenied
                                                            message:@"Camera permission denied."];
                                              }
@@ -138,12 +163,15 @@
             break;
         }
         default:
+            _wantsRunning = NO;
             [self reportError:FASErrorCameraPermissionDenied message:@"Camera permission denied."];
             break;
     }
 }
 
 - (void)stop {
+    _wantsRunning = NO;
+    _tracker = nil;
     self.running = NO;
     _overlayLayer.hidden = YES;
     AVCaptureSession *session = _session;
@@ -163,6 +191,8 @@
     FASEngine *engine = self.engine;
     AVCaptureDevicePosition position = self.cameraPosition;
     self.running = YES;
+    FASLivenessTracker *tracker = [[FASLivenessTracker alloc] init];
+    _tracker = tracker;
 
     dispatch_async(_sessionQueue, ^{
         FASEngine *activeEngine = engine;
@@ -171,8 +201,7 @@
             activeEngine = [FASEngine bundledEngineWithError:&error];
             if (!activeEngine) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    self.running = NO;
-                    [self reportError:error];
+                    [self failWithError:error tracker:tracker];
                 });
                 return;
             }
@@ -182,14 +211,15 @@
         }
         dispatch_sync(self->_videoQueue, ^{
             self->_activeEngine = activeEngine;
+            self->_activeTracker = tracker;
+            self->_failures = 0;
         });
 
         NSError *error;
         if (!self->_configured || self->_configuredPosition != position) {
             if (![self configureSessionForPosition:position error:&error]) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    self.running = NO;
-                    [self reportError:error];
+                    [self failWithError:error tracker:tracker];
                 });
                 return;
             }
@@ -282,34 +312,115 @@
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection *)connection {
     FASEngine *engine = _activeEngine;
+    FASLivenessTracker *tracker = _activeTracker;
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!engine || !pixelBuffer) return;
+    if (!engine || !tracker || !pixelBuffer) return;
 
     const CFTimeInterval begin = CACurrentMediaTime();
     NSError *error;
-    NSArray<FASFace *> *faces = [engine detectFacesInPixelBuffer:pixelBuffer
-                                                     orientation:FASImageOrientationUp
-                                                           error:&error];
+    FASFrameAnalysis *analysis = [engine analyzePixelBuffer:pixelBuffer
+                                                    tracker:tracker
+                                                  threshold:self.livenessThreshold
+                                         requiredLiveFrames:self.requiredLiveFrames
+                                                      error:&error];
     const NSTimeInterval elapsed = CACurrentMediaTime() - begin;
-    if (!faces) return;
+    if (!analysis) {
+        // One bad frame is skipped; a stream of them is reported once.
+        if (++_failures == kMaxFailures) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_tracker == tracker) [self reportError:error];
+            });
+        }
+        return;
+    }
+    _failures = 0;
 
     const CGSize imageSize = CGSizeMake(CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer));
-    FASFace *face = faces.firstObject;
+    FASFace *face = analysis.face;
+
+    // Saved from the frame that completed the check: there is no moment between the check
+    // and the photo in which the face could be swapped.
+    const BOOL mirrored = connection.isVideoMirrored;
+    NSURL *photoURL;
+    NSError *photoError;
+    if (analysis.newlyVerified && self.capturesPhoto) {
+        photoURL = [self writePhoto:pixelBuffer mirrored:mirrored error:&photoError];
+    }
+    const CGFloat photoFaceX = mirrored ? imageSize.width - CGRectGetMaxX(face.bounds) : face.bounds.origin.x;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self.running) return;
+        // Stopped or restarted meanwhile: nobody will receive this photo.
+        if (!self.running || self->_tracker != tracker) {
+            if (photoURL) [NSFileManager.defaultManager removeItemAtURL:photoURL error:nil];
+            return;
+        }
         CGRect frameInView = face ? [self viewRectForImageRect:face.bounds imageSize:imageSize] : CGRectNull;
         [self updateOverlayWithFace:face frame:frameInView];
 
-        FASLivenessResult *result = [[FASLivenessResult alloc] initWithFace:face
-                                                            faceFrameInView:frameInView
-                                                                  imageSize:imageSize
-                                                             processingTime:elapsed];
+        FASLivenessResult *result = [[FASLivenessResult alloc] initWithAnalysis:analysis
+                                                                faceFrameInView:frameInView
+                                                                      imageSize:imageSize
+                                                                 processingTime:elapsed
+                                                                       photoURL:photoURL
+                                                                     photoFaceX:face ? photoFaceX : 0];
+        if (photoError) [self reportError:photoError];
         if ([self.delegate respondsToSelector:@selector(livenessCameraView:didProduceResult:)]) {
             [self.delegate livenessCameraView:self didProduceResult:result];
         }
         if (self.resultHandler) self.resultHandler(result);
     });
+}
+
+/// Writes a 32BGRA frame as an upright, unmirrored JPEG in the app's private cache.
+- (NSURL *)writePhoto:(CVPixelBufferRef)pixelBuffer mirrored:(BOOL)mirrored error:(NSError **)error {
+    const size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    const size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    const CGBitmapInfo info = (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+
+    CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    CGContextRef source = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(pixelBuffer), width, height, 8,
+                                                CVPixelBufferGetBytesPerRow(pixelBuffer), colorSpace, info);
+    CGImageRef frame = source ? CGBitmapContextCreateImage(source) : NULL;
+    CGContextRef target = CGBitmapContextCreate(NULL, width, height, 8, 0, colorSpace, info);
+    CGImageRef photo = NULL;
+    if (frame && target) {
+        if (mirrored) {
+            CGContextTranslateCTM(target, width, 0);
+            CGContextScaleCTM(target, -1, 1);
+        }
+        CGContextDrawImage(target, CGRectMake(0, 0, width, height), frame);
+        photo = CGBitmapContextCreateImage(target);
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    NSData *jpeg = photo ? UIImageJPEGRepresentation([UIImage imageWithCGImage:photo], 0.95) : nil;
+    CGImageRelease(photo);
+    CGImageRelease(frame);
+    CGContextRelease(target);
+    CGContextRelease(source);
+    CGColorSpaceRelease(colorSpace);
+
+    NSURL *url;
+    if (jpeg) {
+        NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
+                                                             inDomains:NSUserDomainMask].firstObject;
+        NSURL *folder = [caches URLByAppendingPathComponent:@"face_liveness_photos" isDirectory:YES];
+        url = [folder URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".jpg"]];
+        if (![NSFileManager.defaultManager createDirectoryAtURL:folder
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:nil] ||
+            ![jpeg writeToURL:url options:NSDataWritingAtomic error:nil]) {
+            url = nil;
+        }
+    }
+    if (!url && error) {
+        *error = [NSError errorWithDomain:FASErrorDomain
+                                     code:FASErrorPhoto
+                                 userInfo:@{NSLocalizedDescriptionKey : @"Could not save the photo."}];
+    }
+    return url;
 }
 
 #pragma mark - Helpers
@@ -336,6 +447,14 @@
     _overlayLayer.strokeColor = (face.isLive ? self.liveColor : self.spoofColor).CGColor;
     _overlayLayer.path = [UIBezierPath bezierPathWithRoundedRect:frame cornerRadius:12].CGPath;
     [CATransaction commit];
+}
+
+- (void)failWithError:(NSError *)error tracker:(FASLivenessTracker *)tracker {
+    if (_tracker != tracker) return;  // already stopped or restarted
+    self.running = NO;
+    _wantsRunning = NO;
+    _tracker = nil;
+    [self reportError:error];
 }
 
 - (void)reportError:(NSInteger)code message:(NSString *)message {

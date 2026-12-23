@@ -1,3 +1,4 @@
+// Modified from upstream 1.1.0; see CHANGELOG.md (1.2.0).
 #import "FaceLivenessCameraComponentView.h"
 
 #import <react/renderer/components/FaceLivenessSpec/ComponentDescriptors.h>
@@ -17,10 +18,6 @@ using namespace facebook::react;
 @implementation FaceLivenessCameraComponentView {
     FASLivenessCameraView *_camera;
     BOOL _active;
-    float _threshold;
-    int _requiredLiveFrames;
-    int _consecutiveLive;
-    BOOL _verifiedNotified;
 }
 
 + (ComponentDescriptorProvider)componentDescriptorProvider
@@ -35,8 +32,6 @@ using namespace facebook::react;
         _props = defaultProps;
 
         _active = YES;
-        _threshold = FASEngine.defaultLivenessThreshold;
-        _requiredLiveFrames = 8;
 
         _camera = [[FASLivenessCameraView alloc] initWithFrame:frame];
         _camera.delegate = self;
@@ -54,9 +49,9 @@ using namespace facebook::react;
     const auto &oldViewProps = *std::static_pointer_cast<FaceLivenessCameraViewProps const>(_props);
     const auto &newViewProps = *std::static_pointer_cast<FaceLivenessCameraViewProps const>(props);
 
-    _threshold = newViewProps.livenessThreshold;
-    _camera.engine.livenessThreshold = _threshold;
-    _requiredLiveFrames = MAX(1, newViewProps.requiredLiveFrames);
+    _camera.livenessThreshold = newViewProps.livenessThreshold;
+    _camera.requiredLiveFrames = MAX(1, newViewProps.requiredLiveFrames);
+    _camera.capturesPhoto = newViewProps.capturePhoto;
     _camera.showsFaceOverlay = newViewProps.showFaceOverlay;
 
     AVCaptureDevicePosition position = newViewProps.cameraPosition == FaceLivenessCameraViewCameraPosition::Back
@@ -72,7 +67,6 @@ using namespace facebook::react;
 
     if (positionChanged && _camera.isRunning) {
         [_camera stop];
-        [self resetVerification];
     }
     if (activeChanged || positionChanged) [self updateRunning];
 }
@@ -87,7 +81,6 @@ using namespace facebook::react;
 {
     [super prepareForRecycle];
     [_camera stop];
-    [self resetVerification];
 }
 
 - (void)updateRunning
@@ -95,41 +88,25 @@ using namespace facebook::react;
     const BOOL shouldRun = _active && self.window != nil;
     if (shouldRun && !_camera.isRunning) {
         [_camera start];
-    } else if (!shouldRun && _camera.isRunning) {
+    } else if (!shouldRun) {
+        // Also while not running yet: the permission prompt may still be open.
         [_camera stop];
-        [self resetVerification];
     }
-}
-
-- (void)resetVerification
-{
-    _consecutiveLive = 0;
-    _verifiedNotified = NO;
 }
 
 #pragma mark - Results
 
 - (void)handleResult:(FASLivenessResult *)result
 {
-    // The engine is created lazily by the camera view; keep its threshold in sync.
-    _camera.engine.livenessThreshold = _threshold;
-
     FASFace *face = result.face;
-    const BOOL live = face != nil && face.livenessScore >= _threshold;
-    if (live) {
-        _consecutiveLive++;
-    } else {
-        _consecutiveLive = 0;
-        _verifiedNotified = NO;
-    }
-    const BOOL verified = _consecutiveLive >= _requiredLiveFrames;
+    FASFrameAnalysis *analysis = result.analysis;
 
     auto emitter = std::static_pointer_cast<const FaceLivenessCameraViewEventEmitter>(_eventEmitter);
     if (!emitter) return;
 
     FaceLivenessCameraViewEventEmitter::OnLivenessResult event{};
     event.hasFace = face != nil;
-    event.isLive = live;
+    event.isLive = face != nil && face.isLive;
     event.livenessScore = face ? face.livenessScore : 0;
     event.detectionConfidence = face ? face.detectionConfidence : 0;
     if (face) {
@@ -145,12 +122,12 @@ using namespace facebook::react;
     event.imageWidth = (int)result.imageSize.width;
     event.imageHeight = (int)result.imageSize.height;
     event.processingTimeMs = result.processingTime * 1000.0;
-    event.consecutiveLiveFrames = _consecutiveLive;
-    event.isVerified = verified;
+    event.consecutiveLiveFrames = (int)analysis.consecutiveLiveFrames;
+    event.isVerified = analysis.isVerified;
+    event.guidance = (int)analysis.guidance;
     emitter->onLivenessResult(event);
 
-    if (verified && !_verifiedNotified) {
-        _verifiedNotified = YES;
+    if (analysis.newlyVerified) {
         FaceLivenessCameraViewEventEmitter::OnVerified verifiedEvent{};
         verifiedEvent.hasFace = event.hasFace;
         verifiedEvent.isLive = event.isLive;
@@ -169,6 +146,9 @@ using namespace facebook::react;
         verifiedEvent.processingTimeMs = event.processingTimeMs;
         verifiedEvent.consecutiveLiveFrames = event.consecutiveLiveFrames;
         verifiedEvent.isVerified = YES;
+        verifiedEvent.guidance = event.guidance;
+        verifiedEvent.photoUri = std::string(result.photoURL.absoluteString.UTF8String ?: "");
+        verifiedEvent.photoFaceX = result.photoFaceX;
         emitter->onVerified(verifiedEvent);
     }
 }
@@ -183,6 +163,7 @@ using namespace facebook::react;
     switch (error.code) {
         case FASErrorCameraPermissionDenied: code = @"permission-denied"; break;
         case FASErrorCameraUnavailable: code = @"camera-unavailable"; break;
+        case FASErrorPhoto: code = @"photo-error"; break;
         default: code = @"engine-error"; break;
     }
     FaceLivenessCameraViewEventEmitter::OnCameraError event{};
